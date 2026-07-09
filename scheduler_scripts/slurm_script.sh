@@ -8,19 +8,6 @@ if [[ -z "${SLURM_JOB_NAME}" ]]; then
     exit 1
 fi
 
-# --- Helper Function: Clean up Remote Node ---
-function cleanup_node() {
-    local node=$1
-    echo "   -> 🧹 Connecting to $node to kill orphaned VS Code processes..."
-    # 1. 'vscode-server' & 'vscode-ipc': Standard remote server processes (match full command line)
-    # 2. 'code': The binary itself (match EXACT name only to avoid killing scripts like 'my_code.py')
-    ssh -T -n -o StrictHostKeyChecking=no -i "${CLUSTER_SSH_KEY}" "$node" \
-        "pkill -u \$(whoami) -f '[v]scode-server' || true; \
-         pkill -u \$(whoami) -f '[v]scode-ipc' || true; \
-         pkill -u \$(whoami) -x 'code' || true" \
-        || echo "      (Warning: Failed to connect to $node for cleanup. Skipping.)"
-}
-
 echo "🔎 Checking for existing '${SLURM_JOB_NAME}' jobs..."
 
 # Get list of old job IDs strictly matching the specific Job Name
@@ -28,20 +15,21 @@ OLD_JOBS=$(squeue -u "${HPC_USER}" -h -o "%A" -n "${SLURM_JOB_NAME}")
 
 if [[ -n "$OLD_JOBS" ]]; then
     for JOB_ID in $OLD_JOBS; do
-        # 1. Identify the node the job is running on
-        JOB_NODE=$(squeue -h -j "$JOB_ID" -o "%N")
-        
-        # 2. Attempt to clean up processes on that node BEFORE cancelling
-        if [[ -n "$JOB_NODE" && "$JOB_NODE" != "Nodes_not_assigned" ]]; then
-            cleanup_node "$JOB_NODE"
-            sleep 1
-        fi
+        # 1. Kill lingering VS Code procs on the node THROUGH SLURM (no SSH).
+        #    'srun --overlap' launches a step inside the existing allocation, so
+        #    we never SSH onto a compute node. Non-fatal if --overlap is
+        #    unsupported (SLURM < 20.11): scancel + the in-job EXIT trap still clean up.
+        echo "   -> 🧹 Killing orphaned VS Code processes for job $JOB_ID via SLURM..."
+        srun --jobid="$JOB_ID" --overlap --quiet bash -c '
+            pkill -u $(whoami) -f "[v]scode-server" || true
+            pkill -u $(whoami) -f "[v]scode-ipc"    || true
+            pkill -u $(whoami) -x "code"            || true' 2>/dev/null || true
 
-        # 3. Cancel the job
+        # 2. Cancel the job (its EXIT trap performs a final cleanup on the node).
         echo "   -> 🚫 Cancelling old tunnel job $JOB_ID..."
         scancel "$JOB_ID"
     done
-    
+
     echo "   -> 💤 Waiting for scheduler to process cancellations..."
     sleep 2
 else
@@ -53,6 +41,17 @@ fi
 echo "🧹 Cleaning up stale lock files in ~/.vscode-server..."
 sleep 2
 find ~/.vscode-server -maxdepth 2 -name "*lock*" -delete 2>/dev/null || true
+
+# The VS Code tunnel lock can block reconnection if left behind. Check for it
+# explicitly and notify the user before removing it (it lives on the shared
+# home filesystem, so clearing it once here covers every compute node).
+TUNNEL_LOCK="${HOME}/.vscode/cli/tunnel-stable.lock"
+if [[ -e "$TUNNEL_LOCK" ]]; then
+    echo "   -> 🔓 Found stale VS Code tunnel lock; removing $TUNNEL_LOCK"
+    rm -f "$TUNNEL_LOCK"
+else
+    echo "   -> No stale VS Code tunnel lock found."
+fi
 
 echo "🚀 Submitting new tunnel job to Slurm..."
 
@@ -77,9 +76,10 @@ pkill -u $(whoami) -f "vscode-server" || true
 pkill -u $(whoami) -x "code" || true
 rm -rf /tmp/vscode-ipc* 2>/dev/null || true
 
-# 2. Define Self-Destruct Handler (for timeouts)
+# 2. Define Self-Destruct Handler. Runs on ANY exit path (see traps below),
+#    so it reaps the node's VS Code processes on timeout, cancel, or normal exit.
 cleanup_handler() {
-    echo "⚠️ TIMEOUT IMMINENT. Performing clean shutdown..."
+    echo "🧹 cleanup_handler running on $(hostname): reaping VS Code processes..."
     if [[ -n "$SSHD_PID" ]]; then
         kill "$SSHD_PID" 2>/dev/null || true
     fi
@@ -87,14 +87,15 @@ cleanup_handler() {
     pkill -u $(whoami) -f "vscode-server" || true
     pkill -u $(whoami) -f "vscode-ipc" || true
     pkill -u $(whoami) -x "code" || true
-    
-    # Clear locks
+
+    # Clear locks (both the remote server and the tunnel CLI dir)
     find ~/.vscode-server -maxdepth 2 -name "*lock*" -delete 2>/dev/null || true
-    exit 0
+    find ~/.vscode/cli -maxdepth 2 -name "*lock*" -delete 2>/dev/null || true
 }
 
-# 3. Trap Signals (Timeout or Manual Cancel)
-trap 'cleanup_handler' SIGUSR1 SIGTERM SIGINT
+# 3. Trap every exit path. Signals re-exit so the EXIT trap does the cleanup once.
+trap 'cleanup_handler' EXIT
+trap 'exit 143' SIGUSR1 SIGTERM SIGINT
 
 echo "Starting SSHD on port ${TUNNEL_PORT}..."
 

@@ -63,8 +63,9 @@ REMOTE_WORKSPACE_PATH=
 # Example: LOCAL_SSH_KEY=~/.ssh/id_rsa
 LOCAL_SSH_KEY=
 
-# The absolute path to an SSH key on the cluster for node-to-node communication.
-# This key must exist on the cluster. You can generate one with:
+# The absolute path to an SSH key on the cluster, used as the tunnel's SSH host key
+# for the sshd started on the compute node. This key must exist on the cluster.
+# You can generate one with:
 # ssh-keygen -t rsa -b 4096 -f ~/.ssh/cluster_key -N ""
 # Example: CLUSTER_SSH_KEY=/users/bsmith1/.ssh/cluster_key
 CLUSTER_SSH_KEY=
@@ -158,7 +159,9 @@ function run_post_config_checks() {
     fi
     echo "✅ Connection to login node successful."
 
-    # 2. Verify the cluster-side SSH key exists
+    # 2. Verify the cluster-side SSH key exists.
+    # This key is used only as the tunnel sshd's host key on the compute node
+    # (slurm_script.sh: sshd -h ${CLUSTER_SSH_KEY}); no node-to-node SSH is used.
     echo "Verifying cluster-side SSH key..."
     if ! ssh -i "${LOCAL_SSH_KEY_EXPANDED}" "${HPC_USER}@${HPC_LOGIN_NODE}" "test -f ${CLUSTER_SSH_KEY}"; then
         echo "❌ The cluster-side SSH key was not found at '${CLUSTER_SSH_KEY}'."
@@ -167,37 +170,7 @@ function run_post_config_checks() {
     fi
     echo "✅ Cluster-side key verified."
 
-    # 3. Check if cluster-side public key is in authorized_keys
-    echo "Verifying cluster-side key is authorized for SSH..."
-    # This command gets the public key from the private key file and checks if it's in authorized_keys
-    if ! ssh -i "${LOCAL_SSH_KEY_EXPANDED}" "${HPC_USER}@${HPC_LOGIN_NODE}" \
-        "PUB_KEY=\$(ssh-keygen -y -f ${CLUSTER_SSH_KEY}) && grep -q -F -- \"\$PUB_KEY\" ~/.ssh/authorized_keys"; then
-        
-        echo "⚠️ The public key for '${CLUSTER_SSH_KEY}' is not in your ~/.ssh/authorized_keys file on the cluster."
-        echo "This is required for the compute node to SSH back to the login node."
-        read -p "Type 'y' to automatically add it: " -r
-        echo # move to a new line
-
-        if [[ "$REPLY" =~ ^[Yy]$ ]]; then
-            echo "Adding public key to authorized_keys on the cluster..."
-            # This command ensures the .ssh dir exists, then appends the public key to authorized_keys
-            if ssh -i "${LOCAL_SSH_KEY_EXPANDED}" "${HPC_USER}@${HPC_LOGIN_NODE}" \
-                "mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keygen -y -f ${CLUSTER_SSH_KEY} >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"; then
-                echo "✅ Public key added successfully."
-            else
-                echo "❌ Failed to add the public key automatically."
-                echo "Please add the public key from '${CLUSTER_SSH_KEY}.pub' to your '~/.ssh/authorized_keys' file on the cluster manually."
-                exit 1
-            fi
-        else
-            echo "Aborting. Please add the public key from '${CLUSTER_SSH_KEY}.pub' to your '~/.ssh/authorized_keys' file on the cluster and run the script again."
-            exit 1
-        fi
-    else
-        echo "✅ Cluster-side key is authorized."
-    fi
-
-    # 4. Create remote log directory
+    # 3. Create remote log directory
     # The variable LOG_OUTPUT_PATH contains placeholders like %x, so we get the directory part.
     local log_dir
     log_dir=$(dirname "${LOG_OUTPUT_PATH}")

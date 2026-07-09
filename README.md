@@ -61,8 +61,16 @@ After the one-time setup, just run the script from the Periscope directory:
 ```
 bash periscope.sh
 ```
-### Tips to Avoid Lingering Processes
+### Lingering Processes
 ---
-If you find that you are leaving orphaned processes after closing your remote session, try removing your tunnel-stable.lock.
-```rm ~/.vscode/cli/tunnel-stable.lock```
+Each tunnel job now cleans up after itself: when the job ends (you close VS Code,
+cancel it, or it hits its time limit), it reaps its own `vscode-server`/`code`
+processes and clears stale lock files in `~/.vscode-server` and `~/.vscode/cli`.
+When you re-run Periscope, any previous tunnel job is cleaned up and cancelled
+through SLURM (`srun --overlap` + `scancel`) — Periscope never SSHes onto a
+compute node.
+
+Note: orphaned processes left on a node from *before* this version can't be
+reached once their job has ended; they will clear when the node reboots or with a
+one-time manual/admin cleanup.
 
