@@ -12,12 +12,12 @@ fi
 function cleanup_node() {
     local node=$1
     echo "   -> 🧹 Connecting to $node to kill orphaned VS Code processes..."
-    # 1. 'vscode-server' & 'vscode-ipc': Standard remote server processes (match full command line)
-    # 2. 'code': The binary itself (match EXACT name only to avoid killing scripts like 'my_code.py')
     ssh -T -n -o StrictHostKeyChecking=no -i "${CLUSTER_SSH_KEY}" "$node" \
         "pkill -u \$(whoami) -f '[v]scode-server' || true; \
          pkill -u \$(whoami) -f '[v]scode-ipc' || true; \
-         pkill -u \$(whoami) -x 'code' || true" \
+         pkill -u \$(whoami) -x 'code' || true; \
+         pkill -u \$(whoami) -f 'tunnel service internal-run' || true; \
+         code tunnel service uninstall 2>/dev/null || true" \
         || echo "      (Warning: Failed to connect to $node for cleanup. Skipping.)"
 }
 
@@ -38,14 +38,14 @@ if [[ -n "$OLD_JOBS" ]]; then
         fi
 
         # 3. Cancel the job
-        echo "   -> 🚫 Cancelling old tunnel job $JOB_ID..."
+        echo "   -> 🚫 Cancelling old connection job $JOB_ID..."
         scancel "$JOB_ID"
     done
     
     echo "   -> 💤 Waiting for scheduler to process cancellations..."
     sleep 2
 else
-    echo "   -> No old tunnel jobs found."
+    echo "   -> No old connection jobs found."
 fi
 
 # --- Shared Filesystem Cleanup ---
@@ -54,7 +54,7 @@ echo "🧹 Cleaning up stale lock files in ~/.vscode-server..."
 sleep 2
 find ~/.vscode-server -maxdepth 2 -name "*lock*" -delete 2>/dev/null || true
 
-echo "🚀 Submitting new tunnel job to Slurm..."
+echo "🚀 Submitting new connection job to Slurm..."
 
 # --- Submit New Job with Timeout Safety ---
 JOB_ID=$(sbatch --parsable \
@@ -69,7 +69,7 @@ JOB_ID=$(sbatch --parsable \
     --output="${LOG_OUTPUT_PATH}" \
     << 'SBATCH_SCRIPT'
 #!/bin/bash
-echo "Tunnel job starting on node $(hostname)..."
+echo "Connection job starting on node $(hostname)..."
 
 # 1. Local Pre-flight Cleanup (cleans /tmp on the new node)
 echo "Running pre-flight cleanup on $(hostname)..."
@@ -84,9 +84,12 @@ cleanup_handler() {
         kill "$SSHD_PID" 2>/dev/null || true
     fi
     # Aggressive cleanup of all VS Code related processes
-    pkill -u $(whoami) -f "vscode-server" || true
-    pkill -u $(whoami) -f "vscode-ipc" || true
+    pkill -u $(whoami) -f "[v]scode-server" || true
+    pkill -u $(whoami) -f "[v]scode-ipc" || true
     pkill -u $(whoami) -x "code" || true
+    pkill -u $(whoami) -f 'tunnel service internal-run'
+    code tunnel service uninstall 2>/dev/null || true
+
     
     # Clear locks
     find ~/.vscode-server -maxdepth 2 -name "*lock*" -delete 2>/dev/null || true
@@ -96,9 +99,13 @@ cleanup_handler() {
 # 3. Trap Signals (Timeout or Manual Cancel)
 trap 'cleanup_handler' SIGUSR1 SIGTERM SIGINT
 
-echo "Starting SSHD on port ${TUNNEL_PORT}..."
+# 4. Dynamically select a free port and advertise it via the job's Comment field.
+# The local SSH ProxyCommand reads this Comment back to learn where to connect.
+TUNNEL_PORT=$(python -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1]); s.close()')
+scontrol update JobId="$SLURM_JOB_ID" Comment="$TUNNEL_PORT"
+echo "Starting SSHD on dynamically-assigned port ${TUNNEL_PORT}..."
 
-# 4. Start SSHD in Background & Wait
+# 5. Start SSHD in Background & Wait
 /usr/sbin/sshd -D -p ${TUNNEL_PORT} -f /dev/null -h ${CLUSTER_SSH_KEY} &
 SSHD_PID=$!
 echo "SSHD running (PID $SSHD_PID). Waiting..."
@@ -123,4 +130,4 @@ while true; do
     sleep 1
 done
 
-echo "🔗 Tunnel is active."
+echo "🔗 Connection is active."
